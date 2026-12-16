@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -106,11 +107,18 @@ func main() {
 	}
 	if mergedConfig.Redis.Enabled {
 		logger.Info("Using Redis cache", "address", mergedConfig.Redis.Address)
-		redisClient := redis.NewClient(&redis.Options{
+		redisOptions := &redis.Options{
 			Addr:     mergedConfig.Redis.Address,
 			Password: mergedConfig.Redis.Password,
 			DB:       mergedConfig.Redis.Database,
-		})
+		}
+		if mergedConfig.Redis.TLS {
+			redisOptions.TLSConfig = &tls.Config{
+				MinVersion:         tls.VersionTLS12,
+				InsecureSkipVerify: mergedConfig.Redis.TLSSkipVerify, //nolint:gosec // opt-in via config
+			}
+		}
+		redisClient := redis.NewClient(redisOptions)
 		redisClient.Ping()
 		uplinkCaches = append(uplinkCaches, apolloredis.NewRedisCache(redisClient))
 	}

@@ -109,6 +109,13 @@ func isIndefinite(expirationTime time.Time) bool {
 	return expirationTime == IndefiniteTimestamp
 }
 
+// StaleCacheKey returns the key under which the last known good entry for a
+// graph and operation is kept indefinitely, so it can be served if the regular
+// entry has expired or is missing and upstream is unavailable.
+func StaleCacheKey(graphRef string, operationName string) string {
+	return MakeCachePrefix(graphRef, operationName) + ":last-known-good"
+}
+
 func DefaultCacheKey(graphRef string, operationName string) string {
 	return MakeCacheKey(graphRef, operationName, map[string]interface{}{"graph_ref": graphRef, "ifAfterId": ""})
 }

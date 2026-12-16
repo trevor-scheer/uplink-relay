@@ -19,6 +19,8 @@ cache:
 #   address: "localhost:6379"
 #   password: admin
 #   database: 0
+#   tls: false
+#   tls_skip_verify: false
 filesystem:
   enabled: true
   directory: ./tempcache/

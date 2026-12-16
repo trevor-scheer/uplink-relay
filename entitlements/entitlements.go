@@ -90,18 +90,31 @@ func FetchRouterLicense(userConfig *config.Config, systemCache cache.Cache, logg
 
 	if userConfig.Cache.Enabled != nil && *userConfig.Cache.Enabled {
 		// Cache the license
-		return CacheLicense(systemCache, logger, graphRef, response.Data.RouterEntitlements.Entitlement.Jwt, expiration, userConfig.Cache.Duration, "")
+		return CacheLicense(systemCache, logger, graphRef, response.Data.RouterEntitlements.Entitlement.Jwt, expiration, response.Data.RouterEntitlements.ID, userConfig.Cache.Duration, "")
 	}
 	return nil
 }
 
-func CacheLicense(systemCache cache.Cache, logger *slog.Logger, graphRef string, entitlementJWT string, id time.Time, duration int, ifAfterId string) error {
+// rawID is the upstream id, stored verbatim so cache hits return exactly the id
+// upstream assigned. expiration is the parsed form of rawID.
+func CacheLicense(systemCache cache.Cache, logger *slog.Logger, graphRef string, entitlementJWT string, expiration time.Time, rawID string, duration int, ifAfterId string) error {
+	cacheKey := cache.DefaultCacheKey(graphRef, uplink.LicenseQuery)
+
+	// An "Unchanged" response carries no JWT. Don't let it replace a cached
+	// license; just refresh the existing entry's expiration.
+	if entitlementJWT == "" {
+		if existing, ok := systemCache.Get(cacheKey); ok {
+			return systemCache.Set(cacheKey, string(existing), duration)
+		}
+		return nil
+	}
+
 	cacheItem := cache.CacheItem{
-		ID:           id.Format(time.RFC3339),
+		ID:           rawID,
 		Content:      []byte(entitlementJWT),
 		Hash:         util.HashString(entitlementJWT),
 		LastModified: time.Now(),
-		Expiration:   id,
+		Expiration:   expiration,
 	}
 
 	cacheBytes, err := json.Marshal(cacheItem)
@@ -109,14 +122,15 @@ func CacheLicense(systemCache cache.Cache, logger *slog.Logger, graphRef string,
 		logger.Error("Failed to marshal license", "graphRef", graphRef, "err", err)
 		return err
 	}
-	logger.Debug("Caching entitlement", "graphRef", graphRef, "iaid", ifAfterId, "id", id, "jwt", entitlementJWT)
+	logger.Debug("Caching entitlement", "graphRef", graphRef, "iaid", ifAfterId, "id", rawID, "jwt", entitlementJWT)
 
-	// Store the schema in the cache
-	cacheKey := cache.MakeCacheKey(graphRef, uplink.LicenseQuery, map[string]interface{}{"graph_ref": graphRef, "ifAfterId": ifAfterId})
-
-	if cacheItem.Content == nil {
-		cache.UpdateNewest(systemCache, logger, graphRef, uplink.LicenseQuery, cacheItem)
+	// Keep an indefinite copy of the last known good license so it can be
+	// served if the regular entry expires and upstream is unavailable.
+	if err := systemCache.Set(cache.StaleCacheKey(graphRef, uplink.LicenseQuery), string(cacheBytes[:]), -1); err != nil {
+		logger.Warn("Failed to store last known good license", "graphRef", graphRef, "err", err)
 	}
 
+	// Store every response under the same key regardless of the request's
+	// ifAfterId, so that Router polls hit one entry.
 	return systemCache.Set(cacheKey, string(cacheBytes[:]), duration)
 }

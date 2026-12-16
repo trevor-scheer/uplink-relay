@@ -59,10 +59,12 @@ type CacheConfig struct {
 
 // RedisConfig defines the configuration for connecting to a Redis cache.
 type RedisConfig struct {
-	Enabled  bool   `yaml:"enabled" json:"enabled" jsonschema:"default=false"` // Whether Redis caching is enabled.
-	Address  string `yaml:"address" json:"address"`                            // Address of the Redis server.
-	Password string `yaml:"password" json:"password,omitempty"`                // Password for Redis authentication.
-	Database int    `yaml:"database" json:"database,omitempty"`                // Database to use in the Redis server.
+	Enabled       bool   `yaml:"enabled" json:"enabled" jsonschema:"default=false"`                           // Whether Redis caching is enabled.
+	Address       string `yaml:"address" json:"address"`                                                      // Address of the Redis server.
+	Password      string `yaml:"password" json:"password,omitempty"`                                          // Password for Redis authentication.
+	Database      int    `yaml:"database" json:"database,omitempty"`                                          // Database to use in the Redis server.
+	TLS           bool   `yaml:"tls" json:"tls,omitempty" jsonschema:"default=false"`                         // Connect to Redis over TLS.
+	TLSSkipVerify bool   `yaml:"tls_skip_verify" json:"tls_skip_verify,omitempty" jsonschema:"default=false"` // Skip verification of the Redis server certificate (only with tls: true).
 }
 
 // FilesystemCacheConfig defines the configuration for connecting to a Redis cache.

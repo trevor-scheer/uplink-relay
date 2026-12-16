@@ -78,22 +78,30 @@ func FetchSchema(userConfig *config.Config, systemCache cache.Cache, logger *slo
 	if decodeErr != nil {
 		return fmt.Errorf("failed to decode response body: %w", decodeErr)
 	}
-	id, err := time.Parse(time.RFC3339, response.Data.RouterConfig.ID)
-	if err != nil {
-		logger.Error("Failed to parse license expiration", "graphRef", variables["graph_ref"], "err", err)
-		return err
-	}
 	if userConfig.Cache.Enabled != nil && *userConfig.Cache.Enabled {
 		// Cache the schema
-		return CacheSchema(systemCache, logger, graphRef, response.Data.RouterConfig.SupergraphSdl, id, "", userConfig.Cache.Duration)
+		return CacheSchema(systemCache, logger, graphRef, response.Data.RouterConfig.SupergraphSdl, response.Data.RouterConfig.ID, "", userConfig.Cache.Duration)
 	}
 	// Return the response
 	return nil
 }
 
-func CacheSchema(systemCache cache.Cache, logger *slog.Logger, graphRef string, schema string, id time.Time, ifAfterID string, duration int) error {
+// id is the upstream version id, stored verbatim so cache hits return exactly
+// the id upstream assigned.
+func CacheSchema(systemCache cache.Cache, logger *slog.Logger, graphRef string, schema string, id string, ifAfterID string, duration int) error {
+	cacheKey := cache.DefaultCacheKey(graphRef, uplink.SupergraphQuery)
+
+	// An "Unchanged" response carries no SDL. Don't let it replace a cached
+	// supergraph; just refresh the existing entry's expiration.
+	if schema == "" {
+		if existing, ok := systemCache.Get(cacheKey); ok {
+			return systemCache.Set(cacheKey, string(existing), duration)
+		}
+		return nil
+	}
+
 	cacheItem := cache.CacheItem{
-		ID:           id.Format(time.RFC3339),
+		ID:           id,
 		Hash:         util.HashString(schema),
 		Expiration:   cache.ExpirationTime(duration),
 		LastModified: time.Now(),
@@ -104,13 +112,15 @@ func CacheSchema(systemCache cache.Cache, logger *slog.Logger, graphRef string, 
 		return err
 	}
 
-	// Store the schema in the cache
-	cacheKey := cache.MakeCacheKey(graphRef, uplink.SupergraphQuery, map[string]interface{}{"graph_ref": graphRef, "ifAfterId": ifAfterID})
-
-	if cacheItem.Content != nil {
-		cache.UpdateNewest(systemCache, logger, graphRef, uplink.SupergraphQuery, cacheItem)
+	// Keep an indefinite copy of the last known good supergraph so it can be
+	// served if the regular entry expires and upstream is unavailable.
+	if err := systemCache.Set(cache.StaleCacheKey(graphRef, uplink.SupergraphQuery), string(cacheBytes[:]), -1); err != nil {
+		logger.Warn("Failed to store last known good schema", "graphRef", graphRef, "err", err)
 	}
 
+	// Store every response under the same key regardless of the request's
+	// ifAfterId, so that Router polls hit one entry instead of creating a new
+	// entry per ifAfterId.
 	logger.Debug("Caching schema", "graphRef", graphRef, "cacheKey", cacheKey)
 	return systemCache.Set(cacheKey, string(cacheBytes[:]), duration)
 }

@@ -190,21 +190,23 @@ func modifyProxiedResponse(config *config.Config, systemCache cache.Cache, cache
 			// Extract the schema from the UplinkResponse
 			supergraph := uplinkResponse.Data.RouterConfig.SupergraphSdl
 
+			// Don't cache errors (for example an invalid graph ref or key).
+			if uplinkResponse.Data.RouterConfig.Typename == "FetchError" {
+				logger.Warn("Upstream returned FetchError for supergraph; not caching", "graphRef", uplinkRequest.Variables["graph_ref"])
+				resp.Body = io.NopCloser(bytes.NewBuffer(responseBody))
+				return nil
+			}
+
 			// Log the UplinkResponse
 			logger.Debug("SupergraphSdlQuery response", "response", uplinkResponse)
 
-			id, err := time.Parse(time.RFC3339, uplinkResponse.Data.RouterConfig.ID)
-			if err != nil {
-				logger.Error("Failed to parse license expiration", "graphRef", uplinkRequest.Variables["graph_ref"], "err", err)
-				return err
-			}
 			if uplinkRequest.Variables["ifAfterId"] == nil {
 				uplinkRequest.Variables["ifAfterId"] = ""
 			}
 			// Cache the response for future requests.
 			if config.Cache.Enabled != nil && *config.Cache.Enabled {
 				logger.Debug("Caching schema", "key", cacheKey)
-				err = schema.CacheSchema(systemCache, logger, uplinkRequest.Variables["graph_ref"].(string), supergraph, id, uplinkRequest.Variables["ifAfterId"].(string), config.Cache.Duration)
+				err = schema.CacheSchema(systemCache, logger, uplinkRequest.Variables["graph_ref"].(string), supergraph, uplinkResponse.Data.RouterConfig.ID, uplinkRequest.Variables["ifAfterId"].(string), config.Cache.Duration)
 				if err != nil {
 					logger.Error("Failed to cache schema", "err", err)
 					return err
@@ -219,6 +221,12 @@ func modifyProxiedResponse(config *config.Config, systemCache cache.Cache, cache
 				logger.Error("Failed to unmarshal response body", "err", err, "responseBody", string(responseBody[:]))
 				return nil
 			}
+			if uplinkResponse.Data.RouterEntitlements.Typename == "FetchError" {
+				logger.Warn("Upstream returned FetchError for license; not caching", "graphRef", uplinkRequest.Variables["graph_ref"])
+				resp.Body = io.NopCloser(bytes.NewBuffer(responseBody))
+				return nil
+			}
+
 			// Log the LicenseQueryResponse
 			logger.Debug("LicenseQuery response", "response", uplinkResponse)
 
@@ -240,7 +248,7 @@ func modifyProxiedResponse(config *config.Config, systemCache cache.Cache, cache
 				if uplinkRequest.Variables["ifAfterId"] != nil {
 					ifAfterId = uplinkRequest.Variables["ifAfterId"].(string)
 				}
-				err = entitlements.CacheLicense(systemCache, logger, uplinkRequest.Variables["graph_ref"].(string), jwt, expiration, config.Cache.Duration, ifAfterId)
+				err = entitlements.CacheLicense(systemCache, logger, uplinkRequest.Variables["graph_ref"].(string), jwt, expiration, uplinkResponse.Data.RouterEntitlements.ID, config.Cache.Duration, ifAfterId)
 				if err != nil {
 					logger.Error("Failed to cache license", "err", err)
 					// do nothing to avoid returning an error
@@ -330,6 +338,12 @@ func makeProxy(config *config.Config, cache cache.Cache, httpClient *http.Client
 		proxy.Transport = httpClient.Transport
 		proxy.ErrorHandler = func(rw http.ResponseWriter, req *http.Request, err error) {
 			logger.Error("HTTP proxy error", "err", err)
+			// Report the failure to the caller so retries and stale-serve can run.
+			// Nothing has been written to rw yet when the upstream request fails.
+			if cw, ok := rw.(*capturingResponseWriter); ok {
+				cw.proxyErr = err
+			}
+			rw.WriteHeader(http.StatusBadGateway)
 		}
 		proxy.ModifyResponse = modifyProxiedResponse(config, cache, cacheKey, uplinkRequest, logger)
 		return proxy
@@ -356,17 +370,27 @@ func handleCacheHit(cacheKey string, cacheItem *cache.CacheItem, logger *slog.Lo
 			if len(cacheItem.Content) == 0 {
 				typename = "Unchanged"
 			}
-			// round the timestamp to help with cache hits
-			timestamp := time.Now().UTC().Round(cacheDuration).Format(time.RFC3339)
+			// Return the id that upstream assigned to this supergraph, not the
+			// current time. Routers send this id back as ifAfterId on their next
+			// poll, and a changing id makes every poll look like a new version.
+			id := cacheItem.ID
+			if ifAfterId != "" && ifAfterId == cacheItem.ID && len(cacheItem.Content) > 0 {
+				// The Router already has this version.
+				typename = "Unchanged"
+			}
+			sdl := string(cacheItem.Content)
+			if typename == "Unchanged" {
+				sdl = ""
+			}
 
 			response = &schema.UplinkSupergraphSdlResponse{
 				Data: struct {
 					RouterConfig schema.UplinkRouterConfig `json:"routerConfig"`
 				}{
 					RouterConfig: schema.UplinkRouterConfig{
-						ID:              timestamp,
+						ID:              id,
 						Typename:        typename,
-						SupergraphSdl:   string(cacheItem.Content[:]),
+						SupergraphSdl:   sdl,
 						MinDelaySeconds: 30,
 					},
 				},
@@ -374,8 +398,10 @@ func handleCacheHit(cacheKey string, cacheItem *cache.CacheItem, logger *slog.Lo
 		} else if strings.Contains(cacheKey, uplink.LicenseQuery) {
 			typename := "RouterEntitlementsResult"
 
-			jwtEntitlement := &entitlements.Jwt{Jwt: string(cacheItem.Content[:])}
-			if len(cacheItem.Content) == 0 {
+			jwtEntitlement := &entitlements.Jwt{Jwt: string(cacheItem.Content)}
+			// If the Router already has this license (same id), or the cached
+			// entry has no JWT, answer Unchanged.
+			if len(cacheItem.Content) == 0 || (ifAfterId != "" && ifAfterId == cacheItem.ID) {
 				typename = "Unchanged"
 				jwtEntitlement = nil
 			}
@@ -529,6 +555,12 @@ func RelayHandler(userConfig *config.Config, currentCache cache.Cache, rrSelecto
 
 		// Make the cache key using the graphID, variantID, and operationName
 		cacheKey := cache.MakeCacheKey(uplinkRequest.Variables["graph_ref"].(string), operationName, uplinkRequest.Variables)
+		// Supergraph and license entries are stored once per graph (see
+		// schema.CacheSchema and entitlements.CacheLicense), independent of the
+		// request's ifAfterId. Look them up the same way so polls hit the cache.
+		if operationName == uplink.SupergraphQuery || operationName == uplink.LicenseQuery {
+			cacheKey = cache.DefaultCacheKey(uplinkRequest.Variables["graph_ref"].(string), operationName)
+		}
 		// If cache is enabled, attempt to retrieve the response from the cache
 		if userConfig.Cache.Enabled != nil && *userConfig.Cache.Enabled {
 			// Check if the response is cached and return it if found
@@ -582,13 +614,29 @@ func RelayHandler(userConfig *config.Config, currentCache cache.Cache, rrSelecto
 		// and cache the response for future requests
 		logger.Debug("Cache miss", "key", cacheKey)
 
+		// Buffer upstream responses so a failed attempt doesn't commit an error
+		// response before retries or the stale-serve fallback have run.
+		cw := newCapturingResponseWriter()
+		requestBody, _ := io.ReadAll(r.Body)
 		success := false
 		for attempt := 0; attempt <= userConfig.Uplink.RetryCount && !success; attempt++ {
-			err := handleCacheMiss(userConfig, currentCache, httpClient, rrSelector, cacheKey, uplinkRequest, logger)(w, r)
+			cw.reset()
+			// Each attempt needs to forward the full request body.
+			r.Body = io.NopCloser(bytes.NewReader(requestBody))
+			err := handleCacheMiss(userConfig, currentCache, httpClient, rrSelector, cacheKey, uplinkRequest, logger)(cw, r)
+			if err == nil && cw.proxyErr != nil {
+				err = cw.proxyErr
+			}
+			if err == nil && cw.status >= http.StatusInternalServerError {
+				err = fmt.Errorf("upstream returned status %d", cw.status)
+			}
 			if err != nil {
 				logger.Error("Request to uplink failed", "attempt", attempt, "err", err)
 				if attempt == userConfig.Uplink.RetryCount {
 					logger.Error("Failed to proxy request", "attempts", userConfig.Uplink.RetryCount, "err", err)
+					if serveStale(userConfig, currentCache, uplinkRequest, operationName, logger, w, r) {
+						return
+					}
 					http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 					return
 				}
@@ -601,8 +649,98 @@ func RelayHandler(userConfig *config.Config, currentCache cache.Cache, rrSelecto
 		}
 		if !success {
 			logger.Error("Failed to proxy request", "operationName", operationName)
+			if serveStale(userConfig, currentCache, uplinkRequest, operationName, logger, w, r) {
+				return
+			}
 			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 			return
 		}
+		cw.flushTo(w)
 	}
+}
+
+// capturingResponseWriter buffers a response until the caller decides to send it.
+type capturingResponseWriter struct {
+	header   http.Header
+	body     bytes.Buffer
+	status   int
+	proxyErr error
+}
+
+func newCapturingResponseWriter() *capturingResponseWriter {
+	return &capturingResponseWriter{header: http.Header{}}
+}
+
+func (c *capturingResponseWriter) reset() {
+	c.header = http.Header{}
+	c.body.Reset()
+	c.status = 0
+	c.proxyErr = nil
+}
+
+func (c *capturingResponseWriter) Header() http.Header { return c.header }
+
+func (c *capturingResponseWriter) WriteHeader(status int) {
+	if c.status == 0 {
+		c.status = status
+	}
+}
+
+func (c *capturingResponseWriter) Write(b []byte) (int, error) {
+	if c.status == 0 {
+		c.status = http.StatusOK
+	}
+	return c.body.Write(b)
+}
+
+func (c *capturingResponseWriter) flushTo(w http.ResponseWriter) {
+	for k, vs := range c.header {
+		for _, v := range vs {
+			w.Header().Add(k, v)
+		}
+	}
+	if c.status == 0 {
+		c.status = http.StatusOK
+	}
+	w.WriteHeader(c.status)
+	_, _ = w.Write(c.body.Bytes())
+}
+
+// serveStale serves the last known good supergraph or license when the cache
+// entry is expired or missing and upstream is unavailable. It ignores the
+// entry's expiration. It returns false if there is nothing to serve.
+func serveStale(userConfig *config.Config, systemCache cache.Cache, uplinkRequest util.UplinkRelayRequest, operationName string, logger *slog.Logger, w http.ResponseWriter, r *http.Request) bool {
+	if userConfig.Cache.Enabled == nil || !*userConfig.Cache.Enabled {
+		return false
+	}
+	if operationName != uplink.SupergraphQuery && operationName != uplink.LicenseQuery {
+		return false
+	}
+	graphRef, ok := uplinkRequest.Variables["graph_ref"].(string)
+	if !ok {
+		return false
+	}
+
+	var item cache.CacheItem
+	found := false
+	for _, key := range []string{cache.StaleCacheKey(graphRef, operationName), cache.DefaultCacheKey(graphRef, operationName)} {
+		raw, ok := systemCache.Get(key)
+		if !ok {
+			continue
+		}
+		if err := json.Unmarshal(raw, &item); err != nil || len(item.Content) == 0 {
+			continue
+		}
+		found = true
+		break
+	}
+	if !found {
+		return false
+	}
+
+	ifAfterId, _ := uplinkRequest.Variables["ifAfterId"].(string)
+	logger.Warn("Upstream unavailable; serving last known good cached response", "graphRef", graphRef, "operationName", operationName, "id", item.ID, "lastModified", item.LastModified)
+	w.Header().Set("X-Cache-Stale", "true")
+	_ = handleCacheHit(cache.MakeCachePrefix(graphRef, operationName), &item, logger, time.Duration(userConfig.Cache.Duration)*time.Second, ifAfterId)(w, r)
+	return true
 }
